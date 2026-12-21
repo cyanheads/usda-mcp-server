@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.3.0](changelog/0.3.x/0.3.0.md) — 2026-12-21 · ⚠️ Breaking
+
+Usage reports are opt-in. Food searches retry accented names without accents after zero hits and flag missing words on the first page. Slow batches split into individual requests sooner.
+
 ## [0.2.3](changelog/0.2.x/0.2.3.md) — 2026-11-19
 
 usda_get_food and usda_get_foods can report how FDC derived each nutrient value, usda_search_foods pages up to 200 foods, usda_list_nutrients takes a query over a table that now holds 269 nutrients, and usda_compare_foods drops repeated IDs and defers past 5.

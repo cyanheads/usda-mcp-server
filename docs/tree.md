@@ -1,6 +1,6 @@
 # usda-mcp-server - Directory Structure
 
-Generated on: 2026-12-21 16:49:00
+Generated on: 2026-12-21 17:07:05
 
 ```text
 usda-mcp-server/
@@ -26,6 +26,7 @@ usda-mcp-server/
 ├── changelog/
 │   ├── 0.1.x/
 │   ├── 0.2.x/
+│   ├── 0.3.x/
 │   └── template.md
 ├── docs/
 │   ├── design.md
