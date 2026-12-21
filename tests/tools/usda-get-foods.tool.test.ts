@@ -13,6 +13,7 @@ import {
   runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { usdaCompareFoods } from '@/mcp-server/tools/definitions/usda-compare-foods.tool.js';
 import { usdaGetFoods } from '@/mcp-server/tools/definitions/usda-get-foods.tool.js';
 import { createFdcFake, RAW_COOKIE, RAW_KALE, RAW_MILK } from '../fdc-fake.js';
 import { allText, firstText, ids, stall } from '../helpers.js';
@@ -1177,6 +1178,32 @@ describe('usdaGetFoods over the real FdcService', () => {
       vi.useRealTimers();
     });
 
+    it('shares ten slots across two full batches and a comparison at the 8 s split', async () => {
+      serve([]);
+      const pending = Promise.all([
+        runToolContract(usdaGetFoods, { fdcIds: ids(20), nutrients: [1003] }),
+        runToolContract(usdaGetFoods, { fdcIds: ids(20, 21), nutrients: [1003] }),
+        runToolContract(usdaCompareFoods, { fdcIds: ids(5, 41), nutrients: [1003] }),
+      ]);
+
+      await vi.advanceTimersByTimeAsync(8_000);
+      expect(sent.filter((batch) => batch.length === 1)).toHaveLength(10);
+      await vi.advanceTimersByTimeAsync(5_000);
+      const [first, second, comparison] = await pending;
+      expect(sent).toHaveLength(48);
+      for (const [result, expected] of [
+        [first, ids(20)],
+        [second, ids(20, 21)],
+        [comparison, ids(5, 41)],
+      ] as const) {
+        expect(result.structuredContent).toMatchObject({
+          foods: expected.map((fdcId) => ({ fdcId })),
+        });
+        const text = allText(result.content);
+        for (const id of expected) expect(text).toContain(`Food ${id}`);
+      }
+    });
+
     it('settles at the deadline with the unanswered ID ahead of the 21st', async () => {
       serve([7]);
       const pending = runToolContract(usdaGetFoods, { fdcIds: ids(21), nutrients: [1003] });
@@ -1206,8 +1233,9 @@ describe('usdaGetFoods over the real FdcService', () => {
         { context: { signal: controller.signal } },
       );
 
-      // The split starts at 15 s; IDs 1 and 2 answer at 16 s, the rest stall.
-      await vi.advanceTimersByTimeAsync(20_000);
+      // The split starts at 8 s; IDs 1 and 2 answer at 9 s, the rest stall.
+      await vi.advanceTimersByTimeAsync(9_000);
+      expect(sent).toEqual([ids(14), ...ids(12).map((id) => [id])]);
       const sentBeforeAbort = sent.length;
       controller.abort('caller went away');
       await vi.advanceTimersByTimeAsync(60_000);

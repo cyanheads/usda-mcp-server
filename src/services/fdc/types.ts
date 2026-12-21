@@ -10,12 +10,7 @@ export type FdcDataType = 'SR Legacy' | 'Foundation' | 'Survey (FNDDS)' | 'Brand
 
 /** Nutrient category filter for usda_list_nutrients. */
 export type NutrientCategory =
-  | 'macronutrients'
-  | 'vitamins'
-  | 'minerals'
-  | 'lipids'
-  | 'amino_acids'
-  | 'other';
+  'macronutrients' | 'vitamins' | 'minerals' | 'lipids' | 'amino_acids' | 'other';
 
 /** A nutrient in the reference dictionary. */
 export interface NutrientReference {
@@ -56,6 +51,7 @@ export interface RawFoodNutrient {
   nutrientId?: number;
   nutrientName?: string;
   nutrientNumber?: string;
+  /** Label percentage on search rows, with a different basis from the per-100 amount. */
   percentDailyValue?: number;
   unitName?: string;
   value?: number;
@@ -78,8 +74,10 @@ export interface RawFoodPortion {
 
 /** A food item in search results. */
 export interface RawSearchFood {
+  additionalDescriptions?: string;
   brandName?: string;
   brandOwner?: string;
+  commonNames?: string;
   dataType?: string;
   description: string;
   fdcId: number;
@@ -88,7 +86,9 @@ export interface RawSearchFood {
   /** Branded only, leading zeros kept (`02114029705`). */
   gtinUpc?: string;
   householdServingFullText?: string;
+  ingredients?: string;
   publishedDate?: string;
+  scientificName?: string;
   score?: number;
   servingSize?: number;
   servingSizeUnit?: string;
@@ -156,7 +156,6 @@ export interface FoodNutrient extends NutrientProvenance {
   id: number;
   name: string;
   number: string;
-  percentDailyValue?: number;
   unit: string;
 }
 

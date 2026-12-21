@@ -20,6 +20,7 @@ import {
 import { getServerConfig } from '@/config/server-config.js';
 import { basisUnitFor } from './basis.js';
 import { nutrientProvenance } from './provenance.js';
+import { isPlainSearch, missingSearchWords, withoutAccents } from './search-terms.js';
 import type {
   FdcDataType,
   FoodDetail,
@@ -34,11 +35,10 @@ import type {
 } from './types.js';
 
 const BASE_URL = 'https://api.nal.usda.gov/fdc/v1';
-/**
- * How long one attempt of a search page or a multi-ID `/foods` batch may wait
- * for response headers, and then again for the body once they arrive.
- */
+/** Search header wait and the fresh body budget for both searches and multi-ID batches. */
 const TIMEOUT_MS = 15_000;
+/** Allow a warm seven-second batch to finish while reserving more time for per-ID refetches. */
+const BATCH_HEADERS_MS = 8_000;
 /**
  * One tool call's budget across every FDC request it makes — each attempt,
  * backoff, honored Retry-After, and per-ID refetch — so its typed error lands
@@ -117,7 +117,6 @@ function normalizeNutrientFromDetail(
     number,
     amount,
     unit,
-    ...(raw.percentDailyValue != null && { percentDailyValue: raw.percentDailyValue }),
     ...(provenance && nutrientProvenance(raw)),
   };
 }
@@ -511,7 +510,7 @@ function isTransientFailure(error: unknown): boolean {
 }
 
 /**
- * An attempt its own {@link TIMEOUT_MS} bound cut, waiting for headers or for
+ * An attempt its own phase timer cut, waiting for headers or for
  * the body after them — neither the deadline nor the caller.
  */
 function isAttemptTimeout(error: unknown): boolean {
@@ -531,7 +530,8 @@ function isAttemptTimeout(error: unknown): boolean {
  * - omitted — a search page: each attempt waits up to {@link TIMEOUT_MS} for
  *   headers, then up to `TIMEOUT_MS` more for the body, and an attempt either
  *   bound cuts is retried.
- * - `'batch'` — several IDs from `/foods`: the same two bounds, and a cut
+ * - `'batch'` — several IDs from `/foods`: {@link BATCH_HEADERS_MS} for
+ *   headers, then {@link TIMEOUT_MS} for the body. A cut
  *   attempt is thrown at once rather than retried, for the caller to split per
  *   ID ({@link fetchEachId}). FDC builds the whole response before sending a
  *   byte, so a retry would only start the same wait over; once headers arrive
@@ -570,6 +570,7 @@ async function fetchFdc<T>(
   },
 ): Promise<T> {
   const budget = options.budget ?? startBudget();
+  const headersMs = options.request === 'batch' ? BATCH_HEADERS_MS : TIMEOUT_MS;
   const apiKey = getServerConfig().fdcApiKey;
   const url = new URL(`${BASE_URL}${path}`);
 
@@ -585,8 +586,8 @@ async function fetchFdc<T>(
          * signal at `error`, as a caller-side deadline, which every batch that
          * splits would then write. It logs any other abort at `info`.
          */
-        const arm = () => bound && setTimeout(() => bound.abort(), TIMEOUT_MS);
-        let timer = arm();
+        const arm = (durationMs: number) => bound && setTimeout(() => bound.abort(), durationMs);
+        let timer = arm(headersMs);
         let phase: 'headers' | 'body' = 'headers';
         try {
           /**
@@ -612,7 +613,7 @@ async function fetchFdc<T>(
 
           // The response is built once headers arrive; the body gets a bound of its own.
           clearTimeout(timer);
-          timer = arm();
+          timer = arm(TIMEOUT_MS);
           phase = 'body';
           const text = await response.text();
           if (/^\s*<(!DOCTYPE\s+html|html[\s>])/i.test(text)) {
@@ -637,7 +638,7 @@ async function fetchFdc<T>(
             !signal.aborted && bound?.signal.aborted
               ? timeout(
                   phase === 'headers'
-                    ? `FDC ${path} attempt was not answered within ${TIMEOUT_MS}ms.`
+                    ? `FDC ${path} attempt was not answered within ${headersMs}ms.`
                     : `FDC ${path} attempt's response body did not finish within ${TIMEOUT_MS}ms of its headers.`,
                   { errorSource: 'AttemptTimeout' },
                 )
@@ -856,6 +857,10 @@ export class FdcService {
   async searchFoods(
     params: {
       query: string;
+      /** Original digits when the tool expanded a barcode into an OR query. */
+      barcode?: string;
+      /** A window probe reads page one only for its totals. */
+      totalsOnly?: boolean;
       dataType?: FdcDataType[];
       brandOwner?: string;
       foodCategory?: string;
@@ -869,7 +874,11 @@ export class FdcService {
     currentPage: number;
     totalPages: number;
     foods: SearchResultFood[];
+    fallbackQuery?: string;
+    missingWords?: string[];
   }> {
+    const query = params.barcode ?? params.query;
+    const plain = isPlainSearch(query);
     const fdcQuery = escapeFdcQuery(params.query);
     ctx.log.debug('Searching FDC foods', {
       query: params.query,
@@ -877,11 +886,8 @@ export class FdcService {
       dataType: params.dataType,
     });
 
-    const body: Record<string, unknown> = {
-      query: fdcQuery,
-      pageSize: params.pageSize ?? 10,
-      pageNumber: params.pageNumber ?? 1,
-    };
+    const { pageSize = 10, pageNumber = 1 } = params;
+    const body: Record<string, unknown> = { pageSize, pageNumber };
     if (params.dataType?.length) body.dataType = params.dataType;
     const brandOwner = params.brandOwner?.trim();
     if (brandOwner) body.brandOwner = encodeFdcFilter(brandOwner);
@@ -889,34 +895,62 @@ export class FdcService {
     if (foodCategory) body.foodCategory = encodeFdcFilter(foodCategory);
     if (params.requireAllWords) body.requireAllWords = true;
 
+    const budget = startBudget();
+    const search = (spelling: string) =>
+      fetchFdc<RawSearchResponse>('/foods/search', {
+        method: 'POST',
+        body: { query: spelling, ...body },
+        ctx,
+        budget,
+        // Only a caller syntax error is an expected 400.
+        ...(!plain && { expectedStatuses: [400] }),
+      });
+    let fallbackQuery: string | undefined;
+    const unavailable = (cause?: unknown) =>
+      serviceUnavailable(
+        `FDC could not complete the search for "${query}"${fallbackQuery ? ` or "${fallbackQuery}" without accents` : ''}.`,
+        { reason: 'search_unavailable', query, retryable: true },
+        { cause },
+      );
     let raw: RawSearchResponse;
     try {
-      /**
-       * A 400 here is FDC's Lucene parser refusing the query — a caller-input
-       * outcome declared as `query_syntax`, so it logs at `debug`.
-       */
-      raw = await fetchFdc<RawSearchResponse>('/foods/search', {
-        method: 'POST',
-        body,
-        ctx,
-        expectedStatuses: [400],
-      });
+      raw = await search(fdcQuery);
+      if (raw.totalHits === 0 && plain && !params.barcode) {
+        fallbackQuery = withoutAccents(query);
+        if (fallbackQuery) {
+          budget.lastRateLimit = undefined;
+          raw = await search(fallbackQuery);
+        }
+      }
     } catch (error) {
       if (error instanceof McpError && error.data?.status === 400) {
+        if (plain) throw unavailable(error);
         throw validationError(
           `FDC rejected the query syntax of "${params.query}".`,
           { reason: 'query_syntax', query: params.query },
           { cause: error },
         );
       }
-      throw error;
+      throw reportDeadline(budget, error);
     }
 
+    if (raw.totalHits == null || !Number.isSafeInteger(raw.totalHits) || raw.totalHits < 0)
+      throw unavailable();
+    const totalPages = raw.totalPages ?? Math.ceil(raw.totalHits / pageSize);
+    const foods = params.totalsOnly ? [] : (raw.foods ?? []);
+    if (!params.totalsOnly && raw.totalHits > 0 && pageNumber <= totalPages && !foods.length)
+      throw unavailable();
+    const missingWords =
+      foods.length && !params.requireAllWords && pageNumber === 1 && !params.barcode
+        ? missingSearchWords(fallbackQuery ?? fdcQuery, foods)
+        : [];
     return {
-      totalHits: raw.totalHits ?? 0,
-      currentPage: raw.currentPage ?? 1,
-      totalPages: raw.totalPages ?? 1,
-      foods: (raw.foods ?? []).map(normalizeSearchFood),
+      totalHits: raw.totalHits,
+      currentPage: raw.currentPage ?? pageNumber,
+      totalPages,
+      foods: foods.map(normalizeSearchFood),
+      ...(fallbackQuery && { fallbackQuery }),
+      ...(missingWords.length && { missingWords }),
     };
   }
 

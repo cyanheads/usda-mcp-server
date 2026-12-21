@@ -1404,6 +1404,7 @@ describe('usdaSearchFoods', () => {
       expect(service.searchFoods).toHaveBeenCalledWith(
         {
           query: '00011110044174 OR 011110044174 OR 0011110044174 OR 01111004417',
+          barcode: '00011110044174',
           dataType: ['Branded', 'Survey (FNDDS)'],
           pageSize: 10,
           pageNumber: 1,

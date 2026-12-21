@@ -1458,7 +1458,7 @@ describe('FdcService', () => {
       expect(FDC_RESULT_WINDOW / FDC_MAX_PAGE_SIZE).toBe(500);
     });
 
-    it('fails a 400 as query_syntax naming the query, never the URL or key', async () => {
+    it('fails a 400 on a trailing AND as query_syntax naming the query, never the URL or key', async () => {
       routeSearch(() =>
         Response.json(
           { error: 'Bad Request', message: 'Invalid request. Please try again.' },
@@ -1555,27 +1555,48 @@ describe('FdcService', () => {
     });
   });
 
+  const repeat = (unit: string, size: number, tail = '') =>
+    unit.repeat(Math.ceil(size / unit.length)) + tail;
+
   /**
-   * `query` has no length cap, so the escaper must stay linear on its worst
-   * shapes. Each shape doubles from 10k to 320k characters against a 5k
-   * baseline (64×), and every size must fit a per-character CPU budget and grow
-   * under 256× the baseline — a quadratic pass shows 4096× — before the next
-   * size runs. Each measurement times a batch of calls, so a 5k call is not read
-   * below the timer's resolution, and keeps the least of three batches. The
-   * baseline is re-timed beside every size and the least growth across those
-   * pairs is asserted, so a move between a performance and an efficiency core
-   * between two measurements cannot fail linear work.
+   * Vitest can only check a synchronous test's wall time after it finishes.
+   * Bound thread CPU at each doubling instead. A 64× input must grow by less
+   * than 256× and stay under 1 µs per character plus 5 ms of fixed overhead.
    */
+  function expectLinearCpu(build: (size: number) => string, encode: (input: string) => string) {
+    let sink = 0;
+    function perCallMicros(input: string): number {
+      const calls = Math.max(1, Math.round(320_000 / input.length));
+      let best = Number.POSITIVE_INFINITY;
+      for (let run = 0; run < 3; run++) {
+        const start = process.threadCpuUsage();
+        for (let call = 0; call < calls; call++) sink += encode(input).length;
+        const used = process.threadCpuUsage(start);
+        best = Math.min(best, (used.user + used.system) / calls);
+      }
+      return best;
+    }
+
+    const base = build(5_000);
+    perCallMicros(base); // warm the JIT before measuring
+    for (let size = 10_000; size <= 320_000; size *= 2) {
+      const input = build(size);
+      let least = Number.POSITIVE_INFINITY;
+      let growth = Number.POSITIVE_INFINITY;
+      // Pair each size with a fresh baseline in case the OS switches CPU cores.
+      for (let pair = 0; pair < 2; pair++) {
+        const baseline = Math.max(perCallMicros(base), 0.01);
+        const elapsed = perCallMicros(input);
+        least = Math.min(least, elapsed);
+        growth = Math.min(growth, elapsed / baseline);
+      }
+      expect(least, `${size} chars`).toBeLessThan(5_000 + size);
+      expect(growth, `${size} chars against 5000`).toBeLessThan(256);
+    }
+    expect(sink).toBeGreaterThan(0);
+  }
+
   describe('escapeFdcQuery timing', () => {
-    const BASE = 5_000;
-    const SIZES = [10_000, 20_000, 40_000, 80_000, 160_000, 320_000];
-    /** Linear work at any size — about 1 µs a character plus fixed overhead. */
-    const budgetUs = (size: number) => 5_000 + size;
-
-    /** Builds a string of about `size` characters by repeating `unit`. */
-    const repeat = (unit: string, size: number, tail = '') =>
-      unit.repeat(Math.ceil(size / unit.length)) + tail;
-
     const SHAPES: ReadonlyArray<readonly [string, (size: number) => string]> = [
       ['repeated opener, no closer', (size) => repeat('(', size)],
       ['nested openers', (size) => `${repeat('(a', size / 2)}${repeat(')', size / 4)}`],
@@ -1592,39 +1613,8 @@ describe('FdcService', () => {
       ['breaks throughout', (size) => repeat('  \r\n', size)],
     ];
 
-    /** Keeps every result observable, so no call can be optimized away. */
-    let sink = 0;
-
-    /** Least thread CPU time per call, in µs, over three batches of about 320k characters each. */
-    function perCallMicros(input: string): number {
-      const calls = Math.max(1, Math.round(320_000 / input.length));
-      let best = Number.POSITIVE_INFINITY;
-      for (let run = 0; run < 3; run++) {
-        const start = process.threadCpuUsage();
-        for (let call = 0; call < calls; call++) sink += escapeFdcQuery(input).length;
-        const used = process.threadCpuUsage(start);
-        best = Math.min(best, (used.user + used.system) / calls);
-      }
-      return best;
-    }
-
-    it.each(SHAPES)('stays linear on %s', (_shape, build) => {
-      const base = build(BASE);
-      perCallMicros(base); // warm the JIT before measuring
-      for (const size of SIZES) {
-        const input = build(size);
-        let least = Number.POSITIVE_INFINITY;
-        let growth = Number.POSITIVE_INFINITY;
-        for (let pair = 0; pair < 2; pair++) {
-          const baseline = Math.max(perCallMicros(base), 0.01);
-          const elapsed = perCallMicros(input);
-          least = Math.min(least, elapsed);
-          growth = Math.min(growth, elapsed / baseline);
-        }
-        expect(least, `${size} chars`).toBeLessThan(budgetUs(size));
-        expect(growth, `${size} chars against ${BASE}`).toBeLessThan(256);
-      }
-      expect(sink).toBeGreaterThan(0);
+    it.each(SHAPES)('stays linear on %s', { timeout: 0 }, (_shape, build) => {
+      expectLinearCpu(build, escapeFdcQuery);
     });
 
     it('escapes the worst shapes as specified', () => {
@@ -1640,27 +1630,7 @@ describe('FdcService', () => {
     });
   });
 
-  /**
-   * `brandOwner` and `foodCategory` have no length cap, so the filter encoder
-   * must stay linear. Each shape doubles from 10k to 320k characters against a
-   * 5k baseline (64×), and every size must fit a per-character CPU budget and
-   * grow under 256× the baseline — a quadratic pass shows 4096× — before the
-   * next size runs. Each measurement times a batch of calls, so a 5k call is not
-   * read below the timer's resolution, and keeps the least of three batches.
-   * The baseline is re-timed beside every size and the least growth across
-   * those pairs is asserted, so a move between a performance and an efficiency
-   * core between two measurements cannot fail linear work.
-   */
   describe('encodeFdcFilter timing', () => {
-    const BASE = 5_000;
-    const SIZES = [10_000, 20_000, 40_000, 80_000, 160_000, 320_000];
-    /** Linear work at any size — about 1 µs a character plus fixed overhead. */
-    const budgetUs = (size: number) => 5_000 + size;
-
-    /** Builds a string of about `size` characters by repeating `unit`. */
-    const repeat = (unit: string, size: number, tail = '') =>
-      unit.repeat(Math.ceil(size / unit.length)) + tail;
-
     const SHAPES: ReadonlyArray<readonly [string, (size: number) => string]> = [
       ['run of backslashes', (size) => repeat('\\', size)],
       ['run of quotes', (size) => repeat('"', size)],
@@ -1672,39 +1642,8 @@ describe('FdcService', () => {
       ['breaks throughout', (size) => repeat('  \r\n', size)],
     ];
 
-    /** Keeps every result observable, so no call can be optimized away. */
-    let sink = 0;
-
-    /** Least thread CPU time per call, in µs, over three batches of about 320k characters each. */
-    function perCallMicros(input: string): number {
-      const calls = Math.max(1, Math.round(320_000 / input.length));
-      let best = Number.POSITIVE_INFINITY;
-      for (let run = 0; run < 3; run++) {
-        const start = process.threadCpuUsage();
-        for (let call = 0; call < calls; call++) sink += encodeFdcFilter(input).length;
-        const used = process.threadCpuUsage(start);
-        best = Math.min(best, (used.user + used.system) / calls);
-      }
-      return best;
-    }
-
-    it.each(SHAPES)('stays linear on %s', (_shape, build) => {
-      const base = build(BASE);
-      perCallMicros(base); // warm the JIT before measuring
-      for (const size of SIZES) {
-        const input = build(size);
-        let least = Number.POSITIVE_INFINITY;
-        let growth = Number.POSITIVE_INFINITY;
-        for (let pair = 0; pair < 2; pair++) {
-          const baseline = Math.max(perCallMicros(base), 0.01);
-          const elapsed = perCallMicros(input);
-          least = Math.min(least, elapsed);
-          growth = Math.min(growth, elapsed / baseline);
-        }
-        expect(least, `${size} chars`).toBeLessThan(budgetUs(size));
-        expect(growth, `${size} chars against ${BASE}`).toBeLessThan(256);
-      }
-      expect(sink).toBeGreaterThan(0);
+    it.each(SHAPES)('stays linear on %s', { timeout: 0 }, (_shape, build) => {
+      expectLinearCpu(build, encodeFdcFilter);
     });
 
     it('encodes the timed shapes as specified', () => {
@@ -1723,8 +1662,8 @@ describe('FdcService', () => {
    * a caller-supplied id, so it must not inflate the error rate. The opt-out is
    * scoped to that one request — `/foods` and `/foods/search` answer 200 for a
    * bad id, so a 404 from either is a genuine anomaly and stays at `error`.
-   * A 400 from `/foods/search` is FDC refusing the caller's query syntax — the
-   * declared `query_syntax` outcome — and logs at `debug` the same way.
+   * A 400 from `/foods/search` on a query with a trailing AND is the declared
+   * `query_syntax` outcome and logs at `debug` the same way.
    */
   describe('expected-status log level', () => {
     /**
@@ -1793,7 +1732,7 @@ describe('FdcService', () => {
       }
     });
 
-    it('logs a search 400 at debug, not error', async () => {
+    it('logs a search 400 on a trailing AND at debug, not error', async () => {
       http.route({
         method: 'POST',
         match: (request) => new URL(request.url).pathname.endsWith('/foods/search'),
@@ -2511,7 +2450,7 @@ describe('FdcService', () => {
     });
 
     /**
-     * A multi-ID `/foods` batch keeps its 15 s bound on headers and on the
+     * A multi-ID `/foods` batch waits 8 s for headers and another 15 s for the
      * body, and retries fast failures; an attempt either bound cuts is not
      * retried whole. Each of its IDs is refetched as `{ fdcIds: [id] }`, all at
      * once up to a process-wide 10 in flight, inside the call's one 45 s
@@ -2579,6 +2518,17 @@ describe('FdcService', () => {
         await vi.advanceTimersByTimeAsync(2 * DEADLINE_MS);
       });
 
+      it('keeps a seven-second batch whole', async () => {
+        const ids = range(20, 1);
+        route(() => answersAfter(7_000, () => Response.json(ids.map(record))));
+        const call = track(service.getFoodsBatch(ids, undefined, createMockContext()));
+
+        await vi.advanceTimersByTimeAsync(7_000);
+
+        expect(call.value?.foods.map((f) => f.fdcId)).toEqual(ids);
+        expect(sent).toEqual([ids]);
+      });
+
       it('sends a batch that answers inside its first attempt as one request, body unchanged', async () => {
         const ids = range(20, 171_077);
         const http = route((fdcIds) =>
@@ -2595,7 +2545,7 @@ describe('FdcService', () => {
         );
       });
 
-      // A 504 maps to Timeout but is FDC's answer, not the attempt's own 15 s cut, so it retries whole.
+      // A 504 maps to Timeout but is FDC's answer, not the attempt's own timeout, so it retries whole.
       it.each([503, 429, 504])('retries the whole batch after a fast %i', async (code) => {
         const ids = [11, 12];
         let batches = 0;
@@ -2624,9 +2574,11 @@ describe('FdcService', () => {
         const ctx = createMockContext();
         const call = track(service.getFoodsBatch([a, b, c], undefined, ctx));
 
-        await vi.advanceTimersByTimeAsync(15_000);
+        await vi.advanceTimersByTimeAsync(7_999);
+        expect(sent).toEqual([[a, b, c]]);
+        await vi.advanceTimersByTimeAsync(1);
         expect(sent).toEqual([[a, b, c], [a], [b], [c]]);
-        expect(startedAt).toEqual([0, 15_000, 15_000, 15_000]);
+        expect(startedAt).toEqual([0, 8_000, 8_000, 8_000]);
 
         await vi.advanceTimersByTimeAsync(20_000 - 1);
         expect(call.settled).toBe(false);
@@ -2646,12 +2598,12 @@ describe('FdcService', () => {
         expect(sent).toHaveLength(4);
       });
 
-      it('returns a batch from one request when its headers land inside 15 s and its body ends after', async () => {
+      it('gives headers just inside 8 s a fresh 15 s for the batch body', async () => {
         const ids = range(20, 1);
-        route(() => streams(14_900, 300, () => ids.map(record)));
+        route(() => streams(7_999, 14_999, () => ids.map(record)));
         const call = track(service.getFoodsBatch(ids, undefined, createMockContext()));
 
-        await vi.advanceTimersByTimeAsync(15_200);
+        await vi.advanceTimersByTimeAsync(22_998);
 
         expect(call.value?.foods.map((f) => f.fdcId)).toEqual(ids);
         expect(sent).toEqual([ids]);
@@ -2704,7 +2656,7 @@ describe('FdcService', () => {
           splitting((id) => answersAfter(1_000, found(id)));
           const call = track(service.getFoodsBatch([11, 12], undefined, createMockContext()));
 
-          await vi.advanceTimersByTimeAsync(16_000);
+          await vi.advanceTimersByTimeAsync(9_000);
 
           expect(call.value?.foods.map((f) => f.fdcId)).toEqual([11, 12]);
           expect(sent).toEqual([[11, 12], [11], [12]]);
@@ -2803,9 +2755,9 @@ describe('FdcService', () => {
       });
 
       it('reports the latest 429 when slow 429s on the batch itself use up the budget', async () => {
-        // Each 429 lands 14.5 s into its attempt, inside the 15 s cut, so the batch never splits.
+        // Each 429 arrives inside 8 s. Two Retry-After waits push attempt three past the deadline.
         const ids = [11, 12];
-        route(() => answersAfter(14_500, status(429)));
+        route(() => answersAfter(7_000, status(429, { 'Retry-After': '13' })));
         const call = track(service.getFoodsBatch(ids, undefined, createMockContext()));
 
         await vi.advanceTimersByTimeAsync(DEADLINE_MS);
@@ -2855,7 +2807,7 @@ describe('FdcService', () => {
         splitting((id) => (id === b ? drops : answersAfter(1_000, found(id))));
         const call = track(runToolContract(usdaGetFoods, { fdcIds: [a, b, c] }));
 
-        // a and c answer at 16 s; b's four attempts drop mid-body and its ladder ends within 10 s of the split.
+        // a and c answer at 9 s; b's four attempts drop mid-body and its ladder ends within 10 s of the split.
         await vi.advanceTimersByTimeAsync(30_000);
 
         expect(call.value?.isError).toBeFalsy();
@@ -2955,15 +2907,15 @@ describe('FdcService', () => {
         expect(singles.max).toBe(10);
         expect(first.value?.foods.map((f) => f.fdcId)).toEqual(range(8, 1));
         expect(second.value?.foods.map((f) => f.fdcId)).toEqual(range(8, 101));
-        // The second call's last six singles waited for the first call's answers at 20 s.
+        // The second call's last six singles waited for the first call's answers at 13 s.
         const secondSingles = startedAt.filter((_t, i) => (sent[i]?.[0] ?? 0) > 100).slice(1);
         expect(secondSingles).toEqual([
-          16_000, 16_000, 20_000, 20_000, 20_000, 20_000, 20_000, 20_000,
+          9_000, 9_000, 13_000, 13_000, 13_000, 13_000, 13_000, 13_000,
         ]);
       });
 
       it('defers an ID still queued at the deadline without sending it', async () => {
-        // b's batch fails fast, then its second attempt is cut near 16 s; c's is cut at 15.5 s,
+        // b's batch fails fast, then its second attempt is cut near 9 s; c's is cut at 8.5 s,
         // so c's nine singles hold their slots past b's deadline at 45 s.
         const b = [201, 202, 203];
         const c = range(9, 301);
@@ -3003,7 +2955,7 @@ describe('FdcService', () => {
             return fdcIds[0] === b[0] && bBatches++ === 0 ? status(503) : stall;
           const [id] = fdcIds;
           if (id === 201) return answersAfter(1_000, found(201));
-          return id === 301 ? answersAfter(29_500, found(301)) : stall;
+          return id === 301 ? answersAfter(36_500, found(301)) : stall;
         });
         const bCall = track(service.getFoodsBatch(b, undefined, createMockContext()));
         await vi.advanceTimersByTimeAsync(500);
@@ -3025,7 +2977,7 @@ describe('FdcService', () => {
         route((fdcIds) => {
           if (fdcIds.length > 1)
             return fdcIds[0] === b[0] && bBatches++ === 0 ? status(503) : stall;
-          return answersAfter(29_800, found(fdcIds[0] ?? 0));
+          return answersAfter(36_800, found(fdcIds[0] ?? 0));
         });
         const bCall = track(service.getFoodsBatch(b, undefined, createMockContext()));
         await vi.advanceTimersByTimeAsync(500);
@@ -3065,7 +3017,7 @@ describe('FdcService', () => {
           service.getFoodsBatch(ids, undefined, createMockContext({ signal: controller.signal })),
         );
 
-        // 1 and 2 answer at 16 s, letting 11 and 12 start; 13 and 14 stay queued.
+        // 1 and 2 answer at 9 s, letting 11 and 12 start; 13 and 14 stay queued.
         await vi.advanceTimersByTimeAsync(20_000);
         expect(sent.filter((s) => s.length === 1)).toHaveLength(12);
         controller.abort('caller went away');
@@ -3081,12 +3033,12 @@ describe('FdcService', () => {
         // All ten slots are free again: a new split starts ten singles at once.
         singles.max = 0;
         track(service.getFoodsBatch(range(10, 501), undefined, createMockContext()));
-        await vi.advanceTimersByTimeAsync(15_000);
+        await vi.advanceTimersByTimeAsync(8_000);
         expect(singles.max).toBe(10);
       });
 
       it('keeps a concurrent call whole when another call aborts mid-split, starting its queued singles as the slots free', async () => {
-        // a's eight singles stall from 15 s; b splits at 16 s into the last two slots and queues six.
+        // a's eight singles stall from 8 s; b splits at 9 s into the last two slots and queues six.
         const a = range(8, 1);
         const b = range(8, 101);
         splitting((id) => (id < 100 ? stall : answersAfter(5_000, found(id))));
@@ -3097,7 +3049,7 @@ describe('FdcService', () => {
         await vi.advanceTimersByTimeAsync(1_000);
         const bCall = track(service.getFoodsBatch(b, undefined, createMockContext()));
 
-        await vi.advanceTimersByTimeAsync(17_000);
+        await vi.advanceTimersByTimeAsync(10_000);
         expect(singles.inFlight).toBe(10);
         controller.abort('caller went away');
         await vi.advanceTimersByTimeAsync(1);
@@ -3115,7 +3067,7 @@ describe('FdcService', () => {
         const bSingles = startedAt.filter(
           (_t, i) => sent[i]?.length === 1 && (sent[i]?.[0] ?? 0) > 100,
         );
-        expect(bSingles).toEqual([16_000, 16_000, 18_000, 18_000, 18_000, 18_000, 18_000, 18_000]);
+        expect(bSingles).toEqual([9_000, 9_000, 11_000, 11_000, 11_000, 11_000, 11_000, 11_000]);
         expect(singles.max).toBe(10);
       });
 
@@ -3141,14 +3093,14 @@ describe('FdcService', () => {
       it('frees every slot when single-ID failures fail the call', async () => {
         splitting(() => status(403));
         const failing = track(service.getFoodsBatch(range(12, 1), undefined, createMockContext()));
-        await vi.advanceTimersByTimeAsync(16_000);
+        await vi.advanceTimersByTimeAsync(9_000);
         expect(failing.error).toMatchObject({ code: JsonRpcErrorCode.Forbidden });
 
         singles.max = 0;
         upstream?.restore();
         splitting((id) => answersAfter(1_000, found(id)));
         const next = track(service.getFoodsBatch(range(10, 501), undefined, createMockContext()));
-        await vi.advanceTimersByTimeAsync(16_000);
+        await vi.advanceTimersByTimeAsync(9_000);
 
         expect(singles.max).toBe(10);
         expect(next.value?.foods).toHaveLength(10);
@@ -3160,7 +3112,7 @@ describe('FdcService', () => {
        */
       describe('a refetch that fails for good', () => {
         it('fails the call when it arrives, aborting the refetches in flight and sending none still queued', async () => {
-          // Ten singles start at 15 s and ten queue; ID 1's 403 lands at 16 s and the rest stall.
+          // Ten singles start at 8 s and ten queue; ID 1's 403 lands at 9 s and the rest stall.
           splitting((id) =>
             id === 1
               ? answersAfter(1_000, status(403))
@@ -3170,7 +3122,7 @@ describe('FdcService', () => {
           );
           const call = track(service.getFoodsBatch(range(20, 1), undefined, createMockContext()));
 
-          await vi.advanceTimersByTimeAsync(16_000);
+          await vi.advanceTimersByTimeAsync(9_000);
 
           expect(call.error).toMatchObject({
             code: JsonRpcErrorCode.Forbidden,
@@ -3178,10 +3130,10 @@ describe('FdcService', () => {
           });
           expect(singles.inFlight).toBe(0);
 
-          // Every slot is free: a call started now splits at 31 s into ten singles at once.
+          // Every slot is free: a call started now splits at 17 s into ten singles at once.
           singles.max = 0;
           const next = track(service.getFoodsBatch(range(10, 501), undefined, createMockContext()));
-          await vi.advanceTimersByTimeAsync(16_000);
+          await vi.advanceTimersByTimeAsync(9_000);
           expect(singles.max).toBe(10);
           expect(next.value?.foods).toHaveLength(10);
 
@@ -3192,7 +3144,7 @@ describe('FdcService', () => {
         });
 
         it('reports the first such failure to arrive, discarding the foods already answered', async () => {
-          // c answers at 15.5 s, b's 403 lands at 16 s, a's 401 would land at 18 s, d stalls.
+          // c answers at 8.5 s, b's 403 lands at 9 s, a's 401 would land at 11 s, d stalls.
           const [a, b, c, d] = [11, 12, 13, 14];
           splitting((id) =>
             id === a
@@ -3205,7 +3157,7 @@ describe('FdcService', () => {
           );
           const call = track(service.getFoodsBatch([a, b, c, d], undefined, createMockContext()));
 
-          await vi.advanceTimersByTimeAsync(16_000);
+          await vi.advanceTimersByTimeAsync(9_000);
 
           expect(call.settled).toBe(true);
           expect(call.value).toBeUndefined();
@@ -3216,7 +3168,7 @@ describe('FdcService', () => {
         });
 
         it('leaves the split running past a transient failure, whose slot goes to the next queued ID', async () => {
-          // ID 1's fast 503s end its ladder by 23.75 s; IDs 2–10 answer at 25 s; 11 and 12 queue.
+          // ID 1's fast 503s end its ladder by 16.75 s; IDs 2–10 answer at 18 s; 11 and 12 queue.
           splitting((id) => (id === 1 ? status(503) : answersAfter(10_000, found(id))));
           const call = track(service.getFoodsBatch(range(12, 1), undefined, createMockContext()));
 
@@ -3228,11 +3180,11 @@ describe('FdcService', () => {
             deferredIds: [1],
           });
           const eleventhAt = startedAt[sent.findIndex((ids) => ids.length === 1 && ids[0] === 11)];
-          expect(eleventhAt).toBeLessThan(25_000);
+          expect(eleventhAt).toBeLessThan(18_000);
         });
 
         it('hands the stopped split’s slots to a concurrent call at once', async () => {
-          // a's eight singles start at 15 s: ID 1's 403 lands at 18 s, the rest stall. b splits at 16 s into the last two slots and queues six.
+          // a's eight singles start at 8 s: ID 1's 403 lands at 11 s, the rest stall. b splits at 9 s into the last two slots and queues six.
           const a = range(8, 1);
           const b = range(8, 101);
           splitting((id) =>
@@ -3246,7 +3198,7 @@ describe('FdcService', () => {
           await vi.advanceTimersByTimeAsync(1_000);
           const bCall = track(service.getFoodsBatch(b, undefined, createMockContext()));
 
-          await vi.advanceTimersByTimeAsync(17_000);
+          await vi.advanceTimersByTimeAsync(10_000);
           expect(aCall.error).toMatchObject({ code: JsonRpcErrorCode.Forbidden });
           expect(bCall.settled).toBe(false);
 
@@ -3259,9 +3211,7 @@ describe('FdcService', () => {
           const bSingles = startedAt.filter(
             (_t, i) => sent[i]?.length === 1 && (sent[i]?.[0] ?? 0) > 100,
           );
-          expect(bSingles).toEqual([
-            16_000, 16_000, 18_000, 18_000, 18_000, 18_000, 18_000, 18_000,
-          ]);
+          expect(bSingles).toEqual([9_000, 9_000, 11_000, 11_000, 11_000, 11_000, 11_000, 11_000]);
           expect(singles.max).toBe(10);
         });
       });

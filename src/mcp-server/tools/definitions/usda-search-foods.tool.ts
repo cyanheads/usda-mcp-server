@@ -90,7 +90,7 @@ export const usdaSearchFoods = tool('usda_search_foods', {
       .string()
       .min(1)
       .describe(
-        'Search terms — food name, ingredient, or UPC/GTIN code. Examples: "chicken breast raw", "banana", "02114029705". A food matching any one unqualified word counts, so a multi-word query also returns foods holding only some of its words; set requireAllWords, or prefix each word with +, to require them all. A query of 8–14 digits alone matches a Branded UPC/GTIN code or an 8-digit Survey (FNDDS) food code. A 12-, 13-, or 14-digit code with a valid GTIN check digit (a printed UPC-A or EAN-13) also matches the other digit forms FDC stores that GTIN in: leading zeros added or dropped down to 12 digits, and the 12-digit form without its check digit. Any other code matches only as FDC stores it, leading zeros included. FDC reads Lucene syntax: "quoted phrases", +required and -excluded terms, AND/OR/NOT, wildcards (chick*), fuzzy matches (beeef~), boosts (beef^5), grouping parentheses, field:value, regex terms (/chick.*/), and ranges ([a TO c], {a TO c}). Any other slash, bracket, or brace (1/8, w/o, beef [raw]), any unpaired parenthesis, and every double quote when the query holds an odd number of them are sent as literal characters.',
+        'Search terms — food name, ingredient, or UPC/GTIN code. Examples: "chicken breast raw", "banana", "02114029705". If a plain accented name has no hits, the search tries it once without accents. A food matching any one unqualified word counts, so a multi-word query also returns foods holding only some of its words; set requireAllWords, or prefix each word with +, to require them all. A query of 8–14 digits alone matches a Branded UPC/GTIN code or an 8-digit Survey (FNDDS) food code. A 12-, 13-, or 14-digit code with a valid GTIN check digit (a printed UPC-A or EAN-13) also matches the other digit forms FDC stores that GTIN in: leading zeros added or dropped down to 12 digits, and the 12-digit form without its check digit. Any other code matches only as FDC stores it, leading zeros included. FDC reads Lucene syntax: "quoted phrases", +required and -excluded terms, AND/OR/NOT, wildcards (chick*), fuzzy matches (beeef~), boosts (beef^5), grouping parentheses, field:value, regex terms (/chick.*/), and ranges ([a TO c], {a TO c}). Any other slash, bracket, or brace (1/8, w/o, beef [raw]), any unpaired parenthesis, and every double quote when the query holds an odd number of them are sent as literal characters.',
       ),
     requireAllWords: z
       .boolean()
@@ -253,7 +253,7 @@ export const usdaSearchFoods = tool('usda_search_foods', {
       .string()
       .optional()
       .describe(
-        `Guidance when the requested pageSize is above FDC's maximum of ${FDC_MAX_PAGE_SIZE} and pages are served at ${FDC_MAX_PAGE_SIZE}, when the requested page is past the last reachable page, or when more foods match than the first ${WINDOW_TEXT} FDC serves.`,
+        `Reports a search without accents or plain words missing from the first page of any-word results. Provides guidance when the requested pageSize is above FDC's maximum of ${FDC_MAX_PAGE_SIZE} and pages are served at ${FDC_MAX_PAGE_SIZE}, when the requested page is past the last reachable page, or when more foods match than the first ${WINDOW_TEXT} FDC serves.`,
       ),
   },
 
@@ -272,6 +272,14 @@ export const usdaSearchFoods = tool('usda_search_foods', {
       recovery:
         'FDC rejected the query syntax. Remove a leading or trailing operator (AND, OR, -, !, ^) or a trailing backslash, or put a backslash before a character meant literally.',
       severity: 'notice',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'search_unavailable',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: 'FDC rejected a plain search or omitted the hit count or an expected page of results.',
+      recovery: 'Retry this search later with the same query.',
+      retryable: true,
       thrownBy: 'service',
     },
     {
@@ -343,9 +351,12 @@ export const usdaSearchFoods = tool('usda_search_foods', {
       pageSize,
     });
 
+    const query = barcodeQuery(trimmedQuery);
     const result = await getFdcService().searchFoods(
       {
-        query: barcodeQuery(trimmedQuery),
+        query,
+        ...(query !== trimmedQuery && { barcode: trimmedQuery }),
+        ...(pastWindow && { totalsOnly: true }),
         dataType,
         pageSize,
         pageNumber: pastWindow ? 1 : input.pageNumber,
@@ -357,7 +368,10 @@ export const usdaSearchFoods = tool('usda_search_foods', {
     );
 
     const exhaustedPage = result.totalHits > 0 && input.pageNumber > result.totalPages;
-    if (result.foods.length === 0 && !exhaustedPage) {
+    const fallback = result.fallbackQuery
+      ? `No matches for "${trimmedQuery}". Searched "${result.fallbackQuery}" without accents.`
+      : '';
+    if (result.totalHits === 0) {
       const dtLabel = dataType.join(', ');
       // A bare code is one token: a simpler query or dropping requireAllWords cannot widen it; a name search can.
       const bareCode = isBareCode(trimmedQuery);
@@ -374,7 +388,10 @@ export const usdaSearchFoods = tool('usda_search_foods', {
         ? ` with ${filters.map(([field, value]) => `${field} "${value}"`).join(' and ')}`
         : '';
       // The caller's query, never the barcode expansion sent for it.
-      const message = `No foods matched "${trimmedQuery}" in ${dtLabel}${withFilters}.`;
+      const alternative = result.fallbackQuery
+        ? ` or "${result.fallbackQuery}" without accents`
+        : '';
+      const message = `No foods matched "${trimmedQuery}"${alternative} in ${dtLabel}${withFilters}.`;
       const lead =
         input.requireAllWords && !bareCode
           ? 'Retry without requireAllWords so a food matching any one query word counts.'
@@ -405,7 +422,7 @@ export const usdaSearchFoods = tool('usda_search_foods', {
       // An error carries no notice, so the message itself says why the size differs from the one sent.
       throw ctx.fail(
         'result_window_exceeded',
-        `Page ${input.pageNumber} at pageSize ${pageSize} is past the first ${WINDOW_TEXT} results FDC serves for "${trimmedQuery}".${clampText ? ` ${clampText}.` : ''}`,
+        `${fallback ? `${fallback} ` : ''}Page ${input.pageNumber} at pageSize ${pageSize} is past the first ${WINDOW_TEXT} results FDC serves for "${result.fallbackQuery ?? trimmedQuery}".${clampText ? ` ${clampText}.` : ''}`,
         {
           query: trimmedQuery,
           pageSize,
@@ -423,6 +440,12 @@ export const usdaSearchFoods = tool('usda_search_foods', {
     const notices: string[] = [];
     if (clampText) {
       notices.push(`${clampText}; currentPage and totalPages count pages of ${FDC_MAX_PAGE_SIZE}.`);
+    }
+    if (fallback) notices.push(fallback);
+    if (result.missingWords) {
+      notices.push(
+        `Not found on this first page: ${result.missingWords.join(', ')}. Check spelling, set requireAllWords: true, or try a fuzzy match (${result.missingWords[0]}~).`,
+      );
     }
     if (exhaustedPage) {
       notices.push(

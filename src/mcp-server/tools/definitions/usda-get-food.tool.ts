@@ -237,10 +237,6 @@ export const usdaGetFood = tool('usda_get_food', {
                 'Nutrient amount — per 100 of basisUnit, or per scaledTo.gramWeight when unit is provided.',
               ),
             unit: z.string().describe('Measurement unit (e.g. "G", "MG", "KCAL").'),
-            percentDailyValue: z
-              .number()
-              .optional()
-              .describe('Percent daily value from product label. Branded items only.'),
             ...NUTRIENT_PROVENANCE_OUTPUT.shape,
           })
           .describe('A single nutrient entry with ID, name, amount, and unit.'),
@@ -484,9 +480,8 @@ export const usdaGetFood = tool('usda_get_food', {
     if (result.nutrients.length > 0) {
       lines.push('\n### Nutrients');
       for (const n of result.nutrients) {
-        const pdv = n.percentDailyValue != null ? ` (${n.percentDailyValue}% DV)` : '';
         lines.push(
-          `- **${escapeMarkdownInline(n.name)}** (ID: ${n.id}${n.number ? `, SR#: ${escapeMarkdownInline(n.number)}` : ''}): ${n.amount} ${escapeMarkdownInline(n.unit)}${pdv}${provenanceText(n)}`,
+          `- **${escapeMarkdownInline(n.name)}** (ID: ${n.id}${n.number ? `, SR#: ${escapeMarkdownInline(n.number)}` : ''}): ${n.amount} ${escapeMarkdownInline(n.unit)}${provenanceText(n)}`,
         );
       }
     } else if (!result.missingNutrients) {

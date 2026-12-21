@@ -14,7 +14,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { usdaGetFood } from '@/mcp-server/tools/definitions/usda-get-food.tool.js';
 import type { FoodDetail, RawFoodDetail } from '@/services/fdc/types.js';
-import { createFdcFake } from '../fdc-fake.js';
+import { createFdcFake, RAW_CHEERIOS } from '../fdc-fake.js';
 import { allText, fdcHttpError, firstText } from '../helpers.js';
 
 let http: FetchMockHarness;
@@ -1293,6 +1293,61 @@ describe('usdaGetFood', () => {
       expect(nutrientLines(result)).toEqual([
         '- **Calcium, Ca** (ID: 1087, SR#: 301): 72.0077 MG — A: Analytical; source: Analytical or derived from analytical; n=5; range 57.5495–79.6621; median 74.8427',
       ]);
+    });
+
+    it('does not advertise a daily value on detail nutrients', () => {
+      const schema = z.toJSONSchema(usdaGetFood.output);
+      expect(schema).toHaveProperty('properties.nutrients.items.properties.amount');
+      expect(schema).not.toHaveProperty('properties.nutrients.items.properties.percentDailyValue');
+    });
+
+    it('keeps a search-only label percentage off both detail surfaces', async () => {
+      const upstream = createFetchMock([
+        {
+          method: 'GET',
+          match: (request) => new URL(request.url).pathname === '/fdc/v1/food/759418',
+          respond: () =>
+            Response.json({
+              ...RAW_CHEERIOS,
+              foodNutrients: [
+                {
+                  nutrient: { id: 1089, number: '303', name: 'Iron, Fe', unitName: 'mg' },
+                  amount: 31.15,
+                  percentDailyValue: 45,
+                },
+              ],
+            }),
+        },
+      ]);
+      upstream.install();
+      try {
+        const result = await runToolContract(usdaGetFood, {
+          fdcId: 759418,
+          quantity: 50,
+          unit: 'g',
+        });
+        expect(nutrientsOf(result)).toStrictEqual([
+          { id: 1089, name: 'Iron, Fe', number: '303', amount: 15.575, unit: 'MG' },
+        ]);
+        expect(nutrientLines(result)).toEqual(['- **Iron, Fe** (ID: 1089, SR#: 303): 15.575 MG']);
+      } finally {
+        upstream.restore();
+      }
+    });
+
+    it('keeps the label derivation on a scaled Branded nutrient without another lookup', async () => {
+      const result = await runToolContract(usdaGetFood, {
+        fdcId: 759418,
+        unit: 'serving',
+        nutrients: [1087],
+        provenance: true,
+      });
+
+      expect(nutrientsOf(result)).toMatchObject([
+        { id: 1087, amount: 100.1, unit: 'MG', derivation: { code: 'LCCD' } },
+      ]);
+      expect(nutrientLines(result)[0]).toContain('100.1 MG — LCCD: Calculated from a daily value');
+      expect(http.calls).toHaveLength(1);
     });
 
     it('reads a Branded food: the manufacturer source on every value, no count or spread', async () => {
