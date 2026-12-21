@@ -32,6 +32,7 @@ await createApp({
    * `MCP_SESSION_MODE` in a deployment still wins over it.
    */
   sessionMode: 'stateless',
+  usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
   tools: allToolDefinitions,
   resources: allResourceDefinitions,
   skills: 'skills',
