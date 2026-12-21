@@ -1,6 +1,6 @@
 # usda-mcp-server - Directory Structure
 
-Generated on: 2026-11-19 13:44:59
+Generated on: 2026-12-21 16:49:00
 
 ```text
 usda-mcp-server/
@@ -168,6 +168,7 @@ usda-mcp-server/
 │   │       ├── fdc-service.ts
 │   │       ├── nutrient-reference.ts
 │   │       ├── provenance.ts
+│   │       ├── search-terms.ts
 │   │       └── types.ts
 │   └── index.ts
 ├── tests/
@@ -181,7 +182,8 @@ usda-mcp-server/
 │   │       ├── basis.test.ts
 │   │       ├── fdc-service.test.ts
 │   │       ├── nutrient-reference.test.ts
-│   │       └── provenance.test.ts
+│   │       ├── provenance.test.ts
+│   │       └── search.test.ts
 │   ├── tools/
 │   │   ├── strict-inputs.test.ts
 │   │   ├── usda-compare-foods.integration.test.ts
@@ -216,6 +218,7 @@ usda-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 
